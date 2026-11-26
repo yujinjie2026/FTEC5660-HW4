@@ -43,7 +43,69 @@ def table_to_text(table_html: str) -> str:
     LLM here.
     """
     ### YOUR CODE HERE
-    return ""
+    from bs4 import BeautifulSoup
+
+    def cell_text(element):
+        return " ".join(element.get_text(" ", strip=True).split()) if element else ""
+
+    def span(cell, attribute):
+        value = str(cell.get(attribute, "1"))
+        return max(1, int(value)) if value.isdecimal() else 1
+
+    table = BeautifulSoup(table_html, "lxml").find("table")
+    if table is None:
+        return ""
+
+    caption = cell_text(table.find("caption", recursive=False))
+    rows = [row for row in table.find_all("tr") if row.find_parent("table") is table]
+    grid = [{} for _ in rows]
+
+    for row_index, row in enumerate(rows):
+        column = 0
+        for cell in row.find_all(["td", "th"], recursive=False):
+            while column in grid[row_index]:
+                column += 1
+            width = span(cell, "colspan")
+            for destination in grid[row_index : row_index + span(cell, "rowspan")]:
+                for offset in range(width):
+                    destination[column + offset] = cell
+            column += width
+
+    headers = {index for index, row in enumerate(rows) if row.find_parent("thead")}
+    if not headers and rows:
+        first_cells = rows[0].find_all(["td", "th"], recursive=False)
+        if first_cells and all(cell.name == "th" and cell.get("scope") != "row" for cell in first_cells):
+            headers.add(0)
+
+    output = [caption] if caption else []
+    for index, row in enumerate(grid):
+        if index in headers or not row:
+            continue
+
+        label_cell = row.get(0)
+        label = cell_text(label_cell)
+        line = label
+        seen = set()
+
+        for column, cell in sorted(row.items()):
+            if column == 0 or cell is label_cell or id(cell) in seen:
+                continue
+            seen.add(id(cell))
+
+            titles = [cell_text(grid[number].get(column)) for number in sorted(headers)]
+            title = " / ".join(dict.fromkeys(name for name in titles if name))
+            value = cell_text(cell)
+            pair = f"{title}: {value}" if title else value
+
+            if line != label and len(line) + 3 + len(pair) > MAX_LINE_CHARS:
+                output.append(line)
+                line = label
+            line += f" | {pair}"
+
+        if line:
+            output.append(line)
+
+    return "\n".join(output)
 
 
 def chunk_document(file_name: str, html: str) -> list[Document]:
@@ -53,7 +115,133 @@ def chunk_document(file_name: str, html: str) -> list[Document]:
     "doc_type" (one of DOC_TYPES). Do not call the LLM here.
     """
     ### YOUR CODE HERE
-    return []
+    from textwrap import wrap
+    from bs4 import BeautifulSoup, Tag
+
+    def plain(element):
+        return " ".join(element.get_text(" ", strip=True).split()) if element else ""
+
+    def years_in(text):
+        return sorted({
+            int(year)
+            for year in re.findall(r"(?<![\d.,])(?:19|20)\d{2}(?!\d|[.,]\d)", text)
+        })
+
+    def add_passage(text, prefix, properties):
+        if not text:
+            return
+        if prefix and prefix != text and len(prefix) < MAX_CHUNK_CHARS // 2:
+            prefix += "\n"
+        else:
+            prefix = ""
+
+        width = MAX_CHUNK_CHARS - len(prefix)
+        passages = [text] if len(text) <= width else wrap(
+            text, width=width, break_on_hyphens=False
+        )
+        for passage in passages:
+            chunks.append(Document(page_content=prefix + passage, metadata=properties))
+
+    block_tags = {"h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "dt", "dd", "table"}
+    ignored_tags = {"nav", "script", "style", "noscript", "svg"}
+
+    def blocks(parent):
+        for child in parent.children:
+            if not isinstance(child, Tag) or child.name in ignored_tags:
+                continue
+            if child.name in block_tags or child.find(list(block_tags)) is None:
+                yield child
+            else:
+                yield from blocks(child)
+
+    soup = BeautifulSoup(html, "lxml")
+    heading = plain(soup.find("h1"))
+    company = re.sub(
+        r"\s*\((?:[^()]+:\s*[A-Z0-9.\-]+|[A-Z0-9.\-]{1,10})\)$", "", heading
+    ).strip()
+    if not company:
+        return []
+
+    lead = "\n".join((
+        plain(soup.title), plain(soup.find("h2")),
+        plain(soup.select_one(".subtitle")), heading,
+    ))
+    report_patterns = (
+        ("research_report", r"FY\s*(\d{4})\s+results? review|results? review(?:\s+for)?\s+(?:FY\s*)?(\d{4})"),
+        ("earnings_call", r"(\d{4})\s+earnings (?:conference )?call|earnings (?:conference )?call(?:\s+for)?\s+(?:FY\s*)?(\d{4})"),
+        ("annual_report", r"annual report\s+(?:FY\s*)?(\d{4})|(?:FY\s*)?(\d{4})\s+annual report"),
+    )
+    for doc_type, pattern in report_patterns:
+        match = re.search(pattern, lead, re.IGNORECASE)
+        if match:
+            year = next(int(value) for value in match.groups() if value)
+            break
+    else:
+        match = re.search(
+            r"fiscal year ended.{0,55}?((?:19|20)\d{2})",
+            plain(soup.body),
+            re.IGNORECASE,
+        )
+        if not match:
+            return []
+        doc_type, year = "annual_report", int(match.group(1))
+
+    if not hasattr(chunk_document, "company_names"):
+        chunk_document.company_names = set()
+    chunk_document.company_names.add(company)
+
+    metadata = {
+        "source": file_name,
+        "company": company,
+        "fiscal_year": year,
+        "doc_type": doc_type,
+    }
+    broker = plain(soup.select_one(".broker")).split("|", 1)[0].strip()
+    if doc_type == "research_report" and broker:
+        metadata["broker"] = broker
+
+    chunks = []
+    headings = {}
+    speaker = ""
+    for element in blocks(soup.body or soup):
+        section = " | ".join(headings.values())
+        subtitle = next(reversed(headings.values()), "")
+
+        if element.name == "table":
+            caption = plain(element.find("caption", recursive=False))
+            rendered = table_to_text(str(element)).splitlines()
+            rows = rendered[1:] if caption else rendered
+            headers = element.find("thead") or element.find("tr")
+            years = years_in(f"{caption} {plain(headers)}") or [year]
+            properties = {
+                **metadata, "kind": "table", "section": section,
+                "caption": caption, "years": years,
+            }
+            if not rows:
+                add_passage(caption, "", {**properties, "row_label": ""})
+            for row in rows:
+                add_passage(
+                    row, caption or subtitle,
+                    {**properties, "row_label": row.partition(" | ")[0]},
+                )
+            continue
+
+        text = plain(element)
+        prefix = speaker or subtitle
+        if element.name in {"h2", "h3", "h4", "h5", "h6"}:
+            level = int(element.name[1:])
+            headings = {depth: value for depth, value in headings.items() if depth < level}
+            headings[level] = text
+            speaker = prefix = ""
+        elif "speaker" in element.get("class", []):
+            speaker, prefix = text, ""
+
+        add_passage(text, prefix, {
+            **metadata, "kind": "text", "section": section,
+            "years": years_in(text) or [year],
+        })
+
+    return chunks
 
 
 def parse_query(question: str) -> dict:
@@ -62,7 +250,122 @@ def parse_query(question: str) -> dict:
     The rules for each field are under Task 2.2 in the handout. You may use make_llm() here.
     """
     ### YOUR CODE HERE
-    return {}
+    question = unicodedata.normalize("NFKC", question)
+    year = re.search(r"(?<![A-Za-z0-9])(?:FY\s*)?((?:19|20)\d{2})(?!\d)", question, re.I)
+
+    if re.search(r"\b(?:earnings|results)\s+(?:conference\s+)?call\b", question, re.I):
+        doc_type = "earnings_call"
+    elif re.search(
+        r"\b(?:target price|price target|investment rating|analyst report|broker(?:age)? report|"
+        r"research report|results review|equity research|forecast(?:s|ed)?\s+for\s+(?!(?:fy|q)\s*\d)|"
+        r"(?<!credit )rating\b.*\b(?:give|assign|set|maintain|issue|raise|cut)|"
+        r"(?:broker|analyst)\w*\b.*\b(?:estimate|projection|recommendation|forecast)\w*)\b",
+        question,
+        re.I,
+    ):
+        doc_type = "research_report"
+    else:
+        doc_type = "annual_report"
+
+    word = r"[A-Z][A-Za-z0-9&.\-]*(?:['’][A-Za-z]{2,}[A-Za-z0-9&.\-]*)*"
+    connector = r"(?:of|the|and|de|del|van|von|&)"
+    name_pattern = rf"{word}(?:\s+(?:{connector}\s+)?{word})*"
+    subject = (
+        rf"\b(?i:did|does|do|was|were|is|are|has|have|had)\s+({name_pattern})"
+        r"(?=\s+(?i:hold|report|generate|earn|spend|announce|headquarter\w*|"
+        r"incorporat\w*|record|make|post|operate|recognize|declare|have|increase|decrease|list)\b|[?]|$)"
+    )
+    months = set(
+        "january february march april may june july august september october november december".split()
+    )
+
+    def clean_name(value):
+        value = value.strip(" \t.,;:?!\"“”")
+        value = re.sub(r"^(?:What|Who|Which|Did|Does|Was|Were|Is|Are|The)\s+", "", value)
+        key = company_key(value)
+        if not key or key in months or re.fullmatch(r"(?:fy|q)\s*\d+|usd", key):
+            return None
+        return value
+
+    def known_names(text):
+        words = re.findall(r"[A-Za-z0-9]+", text.casefold())
+        mentions = []
+
+        for company in sorted(getattr(chunk_document, "company_names", ())):
+            alias = company_key(company).split()
+            if not alias:
+                continue
+            width = len(alias)
+            for start in range(len(words) - width + 1):
+                if words[start:start + width] == alias:
+                    mentions.append((start, start + width, company))
+
+        names = []
+        end = 0
+        for start, stop, company in sorted(mentions, key=lambda item: (item[0], -item[1])):
+            if start >= end:
+                names.append(company)
+                end = stop
+        return names
+
+    companies = []
+    comparison = re.search(
+        r"\b(?:which (?:company|firm|business)|compare|comparison|between|versus|vs|"
+        r"(?:higher|lower|more|less|fewer|larger|smaller)\b[^?]*\bthan)\b",
+        question,
+        re.I,
+    )
+    if comparison:
+        separator = re.search(r":|\bbetween\s+", question, re.I)
+        alternatives = (question[separator.end():] if separator else question).strip()
+        parts = re.split(r"\s+(?:or|versus|vs\.?|than)\s+", alternatives, flags=re.I)
+        if len(parts) == 1 and separator:
+            parts = re.split(r"\s+and\s+", alternatives, flags=re.I)
+
+        if len(parts) == 2:
+            for part in parts:
+                match = re.search(subject, part) or re.match(rf"({name_pattern})", part)
+                candidate = clean_name(match[1]) if match else None
+                known = known_names(part)
+                if candidate and (len(company_key(candidate).split()) > 1 or not known):
+                    companies.append(candidate)
+                elif known:
+                    companies.append(known[0])
+        if not companies:
+            companies = known_names(question)
+
+    if not companies and doc_type == "research_report":
+        target = (
+            rf"\b(?i:give|assign|rate|value|recommend)\s+({name_pattern})|"
+            rf"\b(?i:for|on|of)\s+({name_pattern})(?=[\s,?'’]|$)"
+        )
+        for match in re.finditer(target, question):
+            candidate = clean_name(match[1] or match[2])
+            if candidate:
+                companies.append(candidate)
+                break
+
+    if not companies:
+        possessive = rf"(?<![\w-])({name_pattern})['’](?:s\b|(?!\w))"
+        disclosure = (
+            rf"\b(?i:financial statements (?:of|for)|figures (?:of|for)|performance of|"
+            rf"(?:revenue|income|profit|assets|borrowings|inventories|equity) of)\s+({name_pattern})"
+        )
+        for pattern in (possessive, subject, disclosure):
+            for match in re.finditer(pattern, question):
+                candidate = clean_name(match[1])
+                if candidate:
+                    companies.append(candidate)
+                    break
+            if companies:
+                break
+
+    unique_names = {company_key(name): name for name in companies or known_names(question)}
+    return {
+        "companies": list(unique_names.values()),
+        "fiscal_year": int(year[1]) if year else None,
+        "doc_type": doc_type,
+    }
 
 
 def build_index(chunks: list[Document]) -> Any:
@@ -71,7 +374,100 @@ def build_index(chunks: list[Document]) -> Any:
     Return anything retrieve() needs: a BM25 or TF-IDF index, the chunks grouped by metadata, ...
     """
     ### YOUR CODE HERE
-    return None
+    from collections import defaultdict
+    from types import SimpleNamespace
+    from rank_bm25 import BM25Okapi
+
+    stop_words = set(
+        (
+            "a an and are as at be by company could did do does earn end for from "
+            "generate give had has have higher hold held how in is it its large made "
+            "more much of on or report reported s set share than the their to value "
+            "was were what when where which who with would year fiscal fy usd dollars "
+            "dollar million millions billion billions percent percentage quarter "
+            "quarterly fourth q4 december number many amount size compare between "
+            "review result results announce announced management guide guidance "
+            "forecast forecasted estimate estimated"
+        ).split()
+    )
+    year_pattern = re.compile(r"\b(?:fy\s*|fiscal\s+(?:year\s+)?)?(20\d{2})[ae]?\b", re.I)
+    months = "January|February|March|April|May|June|July|August|September|October|November|December"
+    date_prefix = rf"\d{{1,2}}\s+(?:{months})\s+"
+    date_pattern = re.compile(rf"\b{date_prefix}20\d{{2}}\b", re.I)
+    column_pattern = re.compile(
+        rf"(?:^|\|)\s*(?:fy\s*|{date_prefix})?(20\d{{2}})[ae]?\s*:",
+        re.I,
+    )
+    amount_pattern = re.compile(r"(?<!\w)\(?-?\d[\d,]*(?:\.\d+)?\s*%?\)?")
+
+    def normalise(value):
+        text = unicodedata.normalize("NFKC", value).casefold()
+        aliases = {
+            r"\bcfo\b": "chief financial officer",
+            r"\bceo\b": "chief executive officer",
+            r"\bcoo\b": "chief operating officer",
+            r"\b(?:stock\s+)?buy\s*-?\s*backs?\b": "share repurchase",
+            r"\bprogrammes?\b": "program",
+            r"\b(?:headquartered|headquarters)\b": "headquarter",
+        }
+        for pattern, replacement in aliases.items():
+            text = re.sub(pattern, replacement, text)
+        return " ".join(re.findall(r"[a-z0-9]+", text))
+
+    def tokenise(text):
+        terms = []
+        for token in normalise(text).split():
+            if token.isdigit() or token in stop_words:
+                continue
+            if len(token) > 4 and token.endswith("ies"):
+                token = token[:-3] + "y"
+            elif len(token) > 3 and token.endswith("s") and not token.endswith(("ss", "us", "is")):
+                token = token[:-1]
+            terms.append(token)
+        return terms
+
+    groups = defaultdict(list)
+    entries = []
+    tokenised_chunks = []
+
+    for chunk in chunks:
+        meta = chunk.metadata
+        content = chunk.page_content
+        caption = str(meta.get("caption", ""))
+        row = str(meta.get("row_label", ""))
+        is_table = meta.get("kind") == "table"
+
+        numeric_content = date_pattern.sub(" ", content)
+        if not is_table:
+            numeric_content = year_pattern.sub(" ", numeric_content)
+
+        words = tokenise(content)
+        groups[company_key(meta["company"]), meta["doc_type"]].append(len(entries))
+        tokenised_chunks.append(words or ["_"])
+        entries.append(
+            SimpleNamespace(
+                chunk=chunk,
+                text=normalise(content),
+                words=set(words),
+                row_words=set(tokenise(row)),
+                caption=normalise(caption),
+                caption_words=set(tokenise(caption)),
+                section=normalise(str(meta.get("section", ""))),
+                document_year=int(meta["fiscal_year"]),
+                text_years={int(year) for year in year_pattern.findall(content)},
+                column_years={int(year) for year in column_pattern.findall(content)},
+                has_amount=bool(amount_pattern.search(numeric_content)),
+                is_table=is_table,
+            )
+        )
+
+    return SimpleNamespace(
+        groups=groups,
+        entries=entries,
+        bm25=BM25Okapi(tokenised_chunks) if tokenised_chunks else None,
+        normalise=normalise,
+        tokenise=tokenise,
+    )
 
 
 def retrieve(index: Any, question: str) -> list[Document]:
@@ -80,7 +476,116 @@ def retrieve(index: Any, question: str) -> list[Document]:
     Return [] when the corpus cannot answer the question: the generator then answers NOT_FOUND.
     """
     ### YOUR CODE HERE
-    return []
+    parsed = parse_query(question)
+    companies = list(dict.fromkeys(company_key(name) for name in parsed["companies"]))
+    if index.bm25 is None or not companies or len(companies) > MAX_RETRIEVED:
+        return []
+
+    doc_type = parsed["doc_type"]
+    year = parsed["fiscal_year"]
+    query = index.normalise(question)
+    suffixes = "inc|corp|corporation|ltd|limited|plc|llc|co"
+
+    for company in sorted(parsed["companies"], key=len, reverse=True):
+        name = index.normalise(company)
+        query = re.sub(rf"\b{re.escape(name)}\b(?:\s+(?:{suffixes}))?", " ", query)
+    query = re.sub(r"\b(?:fy\s*)?20\d{2}\b", " ", query)
+
+    if "headquarter" in query or re.search(r"\b(?:where|which city)\b.*\bbased\b", query):
+        intent, terms = "headquarters", {"headquarter"}
+    elif "target price" in query and doc_type == "research_report":
+        intent, terms = "target", {"target", "price"}
+    elif "rating" in query and doc_type == "research_report":
+        intent, terms = "rating", {"rating"}
+    elif re.search(r"\b(?:audit firm|auditor|audited)\b", query):
+        intent, terms = "auditor", {"audit", "audited", "auditor"}
+    elif officer := re.search(r"\bchief\s+(?:[a-z]+\s+){1,2}officer\b", query):
+        intent, terms = "officer", set(index.tokenise(officer.group()))
+    else:
+        intent = "amount"
+        if doc_type == "earnings_call" and "repurchase" in query:
+            terms = {"repurchase"}
+        elif doc_type == "earnings_call" and "revenue growth" in query:
+            terms = {"revenue", "growth"}
+        else:
+            if doc_type == "research_report":
+                query = re.split(r"\b(?:does|did)\b", query, maxsplit=1)[0]
+            terms = set(index.tokenise(query))
+
+    def score(entry):
+        same_edition = year is None or entry.document_year == year
+        if year is not None:
+            if entry.column_years and year not in entry.column_years:
+                return None
+            if not same_edition and year not in entry.text_years:
+                return None
+
+        if intent == "headquarters":
+            if "headquarter" in entry.words:
+                return 36 + 12 * entry.text.startswith("headquarter ")
+            return None
+
+        if intent == "auditor":
+            if {"audited", "statement"} <= entry.words:
+                return 44 + 8 * same_edition
+            if "audit" in entry.section and "auditor" in entry.words:
+                return 29 + 8 * same_edition
+            return None
+
+        if intent == "officer":
+            if not terms <= entry.words:
+                return None
+            executive_table = entry.is_table and "executive officer" in entry.caption
+            return 34 + 18 * executive_table + 12 * same_edition
+
+        if intent == "rating":
+            ratings = r"buy|hold|reduce|sell|neutral|outperform|underperform"
+            if re.search(rf"\brating\s+(?:{ratings})\b", entry.text):
+                standalone = entry.text.startswith("rating ") and len(entry.text.split()) <= 10
+                return 32 + 18 * standalone
+            if "rating" in entry.words and "rating" not in entry.section.split():
+                return 19
+            return None
+
+        if intent == "target":
+            if "target price" in entry.text and entry.has_amount:
+                standalone = re.match(r"(?:12 month )?target price ", entry.text)
+                return 35 + 12 * bool(standalone)
+            return None
+
+        if not entry.has_amount or not terms or not terms <= entry.words | entry.caption_words:
+            return None
+
+        if entry.is_table:
+            row_matches = terms & entry.row_words
+            if not row_matches or not terms <= entry.row_words | entry.caption_words:
+                return None
+            coverage = len(row_matches) / len(terms)
+            extra = min(len(entry.row_words - terms), 6)
+            return 42 + 18 * coverage - extra + 6 * same_edition
+
+        if doc_type == "earnings_call":
+            return 27 + 4 * (year in entry.text_years)
+        return 22 + 5 * same_edition
+
+    evidence = []
+    lexical_scores = index.bm25.get_scores(sorted(terms))
+
+    for company in companies:
+        candidates = []
+        for pos in index.groups.get((company, doc_type), ()):
+            entry = index.entries[pos]
+            direct_score = score(entry)
+            if direct_score is not None:
+                candidates.append((direct_score, lexical_scores[pos], -len(entry.text), pos))
+
+        if not candidates:
+            return []
+
+        best_position = max(candidates)[-1]
+        evidence.append(index.entries[best_position].chunk)
+
+    return evidence
 
 
 # =============================================================================
